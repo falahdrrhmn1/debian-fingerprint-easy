@@ -1,0 +1,11 @@
+[Unit]
+Description=Start fprintd at boot so the fingerprint reader is ready instantly (debian-fingerprint-easy)
+Wants=tudor-host-launcher.service
+After=tudor-host-launcher.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/systemctl start fprintd.service
+
+[Install]
+WantedBy=multi-user.target

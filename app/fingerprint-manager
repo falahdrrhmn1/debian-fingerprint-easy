@@ -1,0 +1,807 @@
+#!/usr/bin/env python3
+"""Fingerprint Manager — enroll, test and maintain fingerprints on Linux.
+
+Part of debian-fingerprint-easy. Talks to fprintd over D-Bus, guides you with
+on-screen instructions, shows the health of the whole fingerprint setup and
+recovers the driver automatically when it gets stuck.
+"""
+import json
+import os
+import shutil
+import subprocess
+import time
+
+import dbus
+import gi
+from dbus.mainloop.glib import DBusGMainLoop
+
+gi.require_version("Gtk", "3.0")
+from gi.repository import GLib, Gtk, Pango  # noqa: E402
+
+DBusGMainLoop(set_as_default=True)
+
+APP_NAME = "Fingerprint Manager"
+BUS_NAME = "net.reactivated.Fprint"
+MANAGER_PATH = "/net/reactivated/Fprint/Manager"
+DEV_IFACE = "net.reactivated.Fprint.Device"
+RESET_CMD = ["pkexec", "/usr/local/sbin/fpm-reset"]
+REPAIR_CMD = ["pkexec", "/usr/local/sbin/fpm-repair"]
+CALL_TIMEOUT = 180  # seconds; enrolling may wait for the polkit password dialog
+TEST_ROUNDS = 5
+TUDOR_LIB = "/usr/sbin/tudor/libtudor.so"
+NAMES_FILE = os.path.join(GLib.get_user_config_dir(), "fingerprint-manager", "names.json")
+
+FINGERS = [
+    ("right-index-finger", "Right index"),
+    ("right-middle-finger", "Right middle"),
+    ("right-thumb", "Right thumb"),
+    ("right-ring-finger", "Right ring"),
+    ("right-little-finger", "Right little"),
+    ("left-index-finger", "Left index"),
+    ("left-middle-finger", "Left middle"),
+    ("left-thumb", "Left thumb"),
+    ("left-ring-finger", "Left ring"),
+    ("left-little-finger", "Left little"),
+]
+FINGER_NAME = dict(FINGERS)
+
+# result -> (kind, message). kind: ok / warn / err / info
+ENROLL_MSG = {
+    "enroll-stage-passed": ("ok", "Good! Lift your finger, then place it again slightly differently."),
+    "enroll-retry-scan": ("warn", "Not clear enough. Place it again and press a bit firmer."),
+    "enroll-swipe-too-short": ("warn", "Too quick. Hold your finger for about 1 second."),
+    "enroll-finger-not-centered": ("warn", "Finger not centred. Place it in the middle of the sensor."),
+    "enroll-remove-and-retry": ("warn", "Lift your finger first, then place it again."),
+    "enroll-duplicate": ("err", "This finger is already enrolled as another finger."),
+    "enroll-data-full": ("err", "The sensor memory is full. Use 'Delete all' first."),
+    "enroll-completed": ("ok", "Done! Finger enrolled."),
+    "enroll-failed": ("err", "Enrollment failed."),
+    "enroll-disconnected": ("err", "The sensor was disconnected."),
+    "enroll-unknown-error": ("err", "Driver error."),
+}
+VERIFY_MSG = {
+    "verify-match": ("ok", "MATCH ✔"),
+    "verify-no-match": ("warn", "No match ✘"),
+    "verify-retry-scan": ("warn", "Not clear enough, place it again."),
+    "verify-swipe-too-short": ("warn", "Too quick, hold for about 1 second."),
+    "verify-finger-not-centered": ("warn", "Finger not centred."),
+    "verify-remove-and-retry": ("warn", "Lift your finger, then place it again."),
+    "verify-disconnected": ("err", "The sensor was disconnected."),
+    "verify-unknown-error": ("err", "Driver error."),
+}
+COLORS = {"ok": "#2e9e44", "warn": "#c98a00", "err": "#d23c3c", "info": None, "off": "#888888"}
+STATE_ICON = {"ok": "🟢", "warn": "🟡", "err": "🔴", "off": "⚪"}
+
+
+# ---------------------------------------------------------------- helpers
+def run(cmd, timeout=4):
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout).stdout.strip()
+    except Exception:
+        return ""
+
+
+def unit_state(unit):
+    return run(["systemctl", "is-active", unit]) or "unknown"
+
+
+def unit_exists(unit):
+    return subprocess.call(["systemctl", "cat", unit], stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL) == 0
+
+
+def file_contains(path, needle, binary=False):
+    try:
+        with open(path, "rb" if binary else "r") as f:
+            data = f.read()
+        return (needle.encode() if binary else needle) in data
+    except Exception:
+        return False
+
+
+def load_names():
+    try:
+        with open(NAMES_FILE) as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def save_names(names):
+    os.makedirs(os.path.dirname(NAMES_FILE), exist_ok=True)
+    tmp = NAMES_FILE + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(names, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, NAMES_FILE)
+
+
+def system_checks():
+    """Return [(title, state, detail)] describing the whole fingerprint setup."""
+    checks = []
+    tudor = unit_exists("tudor-host-launcher.service")
+
+    lsusb = run(["lsusb"])
+    if "06cb:00be" in lsusb:
+        checks.append(("Fingerprint reader", "ok", "Synaptics Tudor 06cb:00be"))
+
+    fpd = unit_state("fprintd.service")
+    warm = "--no-timeout" in run(["systemctl", "show", "fprintd.service", "-p", "ExecStart", "--value"])
+    if fpd == "active" and warm:
+        checks.append(("fprintd", "ok", "Running and kept warm (instant unlock)"))
+    elif fpd == "active":
+        checks.append(("fprintd", "warn", "Running, but exits when idle (slower unlock). Use Repair."))
+    else:
+        checks.append(("fprintd", "warn", f"Not running ({fpd}). It starts on demand; Repair keeps it warm."))
+
+    if tudor:
+        st = unit_state("tudor-host-launcher.service")
+        checks.append(("Tudor driver host", "ok" if st == "active" else "err", st))
+        if file_contains(TUDOR_LIB, "Aborted %d pending transfer", binary=True):
+            checks.append(("Tudor cancel fix", "ok", "Patched: switching user / cancelling no longer breaks the reader"))
+        else:
+            checks.append(("Tudor cancel fix", "err",
+                           "Not installed: the reader breaks after a cancelled scan. Re-run install.sh --rebuild"))
+        held = "libfprint-2-2" in run(["apt-mark", "showhold"])
+        checks.append(("libfprint-tod protected", "ok" if held else "warn",
+                       "On hold, apt upgrades will not break it" if held else
+                       "Not on hold: an apt upgrade may replace it (sudo apt-mark hold libfprint-2-2)"))
+
+    wd = unit_state("fpm-watchdog.service")
+    checks.append(("Auto-recovery", "ok" if wd == "active" else "warn",
+                   "Watchdog running" if wd == "active" else f"Watchdog {wd}. Use Repair."))
+    checks.append(("Resume from sleep", "ok" if os.path.exists("/usr/lib/systemd/system-sleep/fpm-resume") else "warn",
+                   "Driver is refreshed after suspend" if os.path.exists("/usr/lib/systemd/system-sleep/fpm-resume")
+                   else "Hook missing. Use Repair."))
+
+    if os.path.exists("/usr/libexec/xfce4-screensaver-dialog") or os.path.exists("/usr/libexec/xfce4-screensaver-dialog.real"):
+        if file_contains("/etc/pam.d/xfce4-screensaver", "pam_fprintd"):
+            checks.append(("XFCE lock screen", "ok", "Fingerprint enabled"))
+        else:
+            checks.append(("XFCE lock screen", "warn", "Fingerprint not enabled. Use Repair."))
+        fixed = os.path.exists("/usr/libexec/xfce4-screensaver-dialog.real")
+        checks.append(("Lock screen cursor", "ok" if fixed else "warn",
+                       "No busy cursor while waiting for a finger" if fixed else "Busy cursor not fixed. Use Repair."))
+
+    gdm_conf = "/etc/gdm3/greeter.dconf-defaults"
+    if os.path.exists("/etc/pam.d/gdm-fingerprint"):
+        disabled = False
+        try:
+            with open(gdm_conf) as f:
+                disabled = any(l.strip().replace(" ", "") == "enable-fingerprint-authentication=false" for l in f)
+        except Exception:
+            pass
+        checks.append(("Login / switch-user screen (GDM)", "off" if disabled else "ok",
+                       f"Disabled in {gdm_conf}" if disabled else "Fingerprint enabled"))
+
+    common = run(["grep", "-l", "pam_fprintd", "/etc/pam.d/common-auth"])
+    checks.append(("sudo & other password prompts", "ok" if common else "off",
+                   "Fingerprint enabled" if common else "Password only (enable with: sudo pam-auth-update)"))
+    return checks
+
+
+# ---------------------------------------------------------------- app
+class App(Gtk.Window):
+    def __init__(self):
+        super().__init__(title=APP_NAME)
+        self.set_default_size(660, 760)
+        self.set_border_width(14)
+        self.set_icon_name("fingerprint-manager")
+        self.connect("destroy", self.on_quit)
+
+        self.bus = dbus.SystemBus()
+        self.dev = None
+        self.dev_path = None
+        self.op = None            # None / "enroll" / "verify" / "reset" / "repair"
+        self.receivers = []
+        self.stages = 0
+        self.stage_done = 0
+        self.test_round = 0
+        self.test_ok = 0
+        self.test_bad = 0
+        self.auto_reset_tries = 0
+        self._last_action = None
+        self.names = load_names()
+        self.enrolled = []
+
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        self.add(box)
+
+        self.sensor_lbl = Gtk.Label(xalign=0)
+        self.sensor_lbl.set_line_wrap(True)
+        box.pack_start(self.sensor_lbl, False, False, 0)
+
+        # big instruction panel
+        frame = Gtk.Frame()
+        inner = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        inner.set_border_width(14)
+        frame.add(inner)
+        self.big = Gtk.Label()
+        self.big.set_line_wrap(True)
+        self.big.set_justify(Gtk.Justification.CENTER)
+        self.big.set_size_request(-1, 90)
+        inner.pack_start(self.big, False, False, 0)
+        self.progress = Gtk.ProgressBar(show_text=True)
+        inner.pack_start(self.progress, False, False, 0)
+        box.pack_start(frame, False, False, 0)
+
+        self.notebook = Gtk.Notebook()
+        box.pack_start(self.notebook, True, True, 0)
+        self.notebook.append_page(self.build_fingers_page(), Gtk.Label(label="Fingers"))
+        self.notebook.append_page(self.build_system_page(), Gtk.Label(label="System"))
+        self.notebook.connect("switch-page", self.on_switch_page)
+
+        exp = Gtk.Expander(label="Activity log")
+        sw = Gtk.ScrolledWindow()
+        sw.set_size_request(-1, 130)
+        self.logview = Gtk.TextView(editable=False, cursor_visible=False)
+        self.logview.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
+        self.logview.override_font(Pango.FontDescription("monospace 9"))
+        self.logbuf = self.logview.get_buffer()
+        for k, c in COLORS.items():
+            if c:
+                self.logbuf.create_tag(k, foreground=c)
+        sw.add(self.logview)
+        exp.add(sw)
+        box.pack_start(exp, False, False, 0)
+
+        self.say("Ready. Choose an action below.", "info")
+        self.set_busy(None)
+        self.refresh()
+        self.refresh_system()
+        self.show_all()
+
+    # ---------- pages ----------
+    def build_fingers_page(self):
+        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        page.set_border_width(10)
+        sw = Gtk.ScrolledWindow()
+        sw.set_vexpand(True)
+        self.listbox = Gtk.ListBox()
+        self.listbox.set_selection_mode(Gtk.SelectionMode.NONE)
+        sw.add(self.listbox)
+        page.pack_start(sw, True, True, 0)
+
+        self.btn_add = Gtk.Button(label="＋ Add finger")
+        self.btn_add.connect("clicked", self.on_add)
+        page.pack_start(self.btn_add, False, False, 0)
+
+        row = Gtk.Box(spacing=6)
+        self.btn_test = Gtk.Button(label=f"Test {TEST_ROUNDS}×")
+        self.btn_test.connect("clicked", self.on_test)
+        self.btn_stop = Gtk.Button(label="Stop")
+        self.btn_stop.connect("clicked", self.on_stop)
+        self.btn_delete = Gtk.Button(label="Delete all")
+        self.btn_delete.connect("clicked", self.on_delete_all)
+        for b in (self.btn_test, self.btn_stop, self.btn_delete):
+            row.pack_start(b, True, True, 0)
+        page.pack_start(row, False, False, 0)
+        return page
+
+    def build_system_page(self):
+        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        page.set_border_width(10)
+        intro = Gtk.Label(xalign=0)
+        intro.set_line_wrap(True)
+        intro.set_markup("Everything that makes fingerprint login work on this computer. "
+                         "If something is not green, click <b>Repair</b>.")
+        page.pack_start(intro, False, False, 0)
+        sw = Gtk.ScrolledWindow()
+        sw.set_vexpand(True)
+        self.sys_grid = Gtk.Grid(column_spacing=10, row_spacing=6)
+        sw.add(self.sys_grid)
+        page.pack_start(sw, True, True, 0)
+        row = Gtk.Box(spacing=6)
+        b_refresh = Gtk.Button(label="Refresh")
+        b_refresh.connect("clicked", lambda *_: self.refresh_system())
+        self.btn_reset = Gtk.Button(label="Restart driver")
+        self.btn_reset.connect("clicked", lambda *_: self.reset_driver("Manual restart."))
+        self.btn_repair = Gtk.Button(label="Repair…")
+        self.btn_repair.set_tooltip_text("Re-apply all fixes and tweaks (asks for your password)")
+        self.btn_repair.connect("clicked", self.on_repair)
+        for b in (b_refresh, self.btn_reset, self.btn_repair):
+            row.pack_start(b, True, True, 0)
+        page.pack_start(row, False, False, 0)
+        return page
+
+    def on_switch_page(self, _nb, _page, num):
+        if num == 1:
+            self.refresh_system()
+
+    def refresh_system(self):
+        for child in self.sys_grid.get_children():
+            self.sys_grid.remove(child)
+        for i, (title, state, detail) in enumerate(system_checks()):
+            icon = Gtk.Label(label=STATE_ICON.get(state, "⚪"))
+            t = Gtk.Label(xalign=0)
+            t.set_markup(f"<b>{GLib.markup_escape_text(title)}</b>")
+            d = Gtk.Label(label=detail, xalign=0)
+            d.set_line_wrap(True)
+            d.set_hexpand(True)
+            self.sys_grid.attach(icon, 0, i, 1, 1)
+            self.sys_grid.attach(t, 1, i, 1, 1)
+            self.sys_grid.attach(d, 2, i, 1, 1)
+        self.sys_grid.show_all()
+
+    # ---------- display ----------
+    def say(self, text, kind="info", sub=None):
+        color = COLORS.get(kind)
+        esc = GLib.markup_escape_text(text)
+        attr = f' foreground="{color}"' if color else ""
+        markup = f'<span size="x-large" weight="bold"{attr}>{esc}</span>'
+        if sub:
+            markup += f"\n<span size='small'>{GLib.markup_escape_text(sub)}</span>"
+        self.big.set_markup(markup)
+        self.log(text + (f" — {sub}" if sub else ""), kind)
+
+    def log(self, text, kind="info"):
+        end = self.logbuf.get_end_iter()
+        line = f"{time.strftime('%H:%M:%S')}  {text}\n"
+        if COLORS.get(kind):
+            self.logbuf.insert_with_tags_by_name(end, line, kind)
+        else:
+            self.logbuf.insert(end, line)
+        self.logview.scroll_to_iter(self.logbuf.get_end_iter(), 0, False, 0, 0)
+
+    def set_busy(self, op):
+        self.op = op
+        idle = op is None
+        for b in (self.btn_add, self.listbox, self.btn_test, self.btn_delete, self.btn_reset, self.btn_repair):
+            b.set_sensitive(idle)
+        self.btn_stop.set_sensitive(op in ("enroll", "verify"))
+        if idle:
+            self.btn_add.set_sensitive(len(self.enrolled) < len(FINGERS))
+
+    def refresh(self):
+        try:
+            dev = self.get_device()
+            name = dev.Get(DEV_IFACE, "name", dbus_interface=dbus.PROPERTIES_IFACE)
+        except dbus.DBusException as e:
+            self.sensor_lbl.set_markup(
+                f"<b>Reader:</b> 🔴 not available ({GLib.markup_escape_text(e.get_dbus_name() or str(e))})")
+            self.fill_list([])
+            return []
+        try:
+            fingers = [str(f) for f in dev.ListEnrolledFingers("", dbus_interface=DEV_IFACE)]
+        except dbus.DBusException:
+            fingers = []  # NoEnrolledPrints
+        self.sensor_lbl.set_markup(f"<b>Reader:</b> 🟢 {GLib.markup_escape_text(str(name))}")
+        self.fill_list(fingers)
+        return fingers
+
+    # ---------- finger list ----------
+    def label_of(self, fid):
+        return self.names.get(fid) or FINGER_NAME.get(fid, fid)
+
+    def fill_list(self, fingers):
+        self.enrolled = fingers
+        for child in self.listbox.get_children():
+            self.listbox.remove(child)
+        if not fingers:
+            self.listbox.add(Gtk.Label(label="No fingers enrolled yet — click ＋ Add finger", xalign=0))
+        order = [f for f, _ in FINGERS]
+        for fid in sorted(fingers, key=lambda f: order.index(f) if f in order else 99):
+            row = Gtk.Box(spacing=6)
+            row.set_border_width(4)
+            txt = Gtk.Label(xalign=0)
+            custom = self.names.get(fid)
+            base = FINGER_NAME.get(fid, fid)
+            txt.set_markup(f"<b>{GLib.markup_escape_text(custom or base)}</b>"
+                           + (f"  <span size='small' alpha='60%'>({GLib.markup_escape_text(base)})</span>"
+                              if custom else ""))
+            row.pack_start(txt, True, True, 0)
+            for label, tip, cb in (("✏ Rename", "Change the display name", self.on_rename),
+                                   ("⟳ Re-enroll", "Record this finger again", self.on_reenroll),
+                                   ("🗑 Delete", "Delete this finger", self.on_delete_one)):
+                b = Gtk.Button(label=label)
+                b.set_tooltip_text(tip)
+                b.connect("clicked", cb, fid)
+                row.pack_start(b, False, False, 0)
+            self.listbox.add(row)
+        self.listbox.show_all()
+        if self.op is None:
+            self.btn_add.set_sensitive(len(fingers) < len(FINGERS))
+
+    def ask_name(self, title, default, slots=None):
+        """Name dialog (+ finger choice when slots is given). Returns (slot, name) or None."""
+        dlg = Gtk.Dialog(title=title, transient_for=self, modal=True)
+        dlg.add_buttons("Cancel", Gtk.ResponseType.CANCEL, "OK", Gtk.ResponseType.OK)
+        dlg.set_default_response(Gtk.ResponseType.OK)
+        area = dlg.get_content_area()
+        area.set_spacing(8)
+        area.set_border_width(12)
+        combo = None
+        if slots:
+            area.add(Gtk.Label(label="Which finger do you want to enroll?", xalign=0))
+            combo = Gtk.ComboBoxText()
+            for fid in slots:
+                combo.append(fid, FINGER_NAME[fid])
+            combo.set_active(0)
+            area.add(combo)
+        area.add(Gtk.Label(label='Name (optional, e.g. "Main", "Backup"):', xalign=0))
+        entry = Gtk.Entry(text=default or "")
+        entry.set_activates_default(True)
+        area.add(entry)
+        dlg.show_all()
+        resp = dlg.run()
+        slot = combo.get_active_id() if combo else None
+        name = entry.get_text().strip()
+        dlg.destroy()
+        if resp != Gtk.ResponseType.OK:
+            return None
+        return slot, name
+
+    def set_name(self, fid, name):
+        if name and name != FINGER_NAME.get(fid):
+            self.names[fid] = name
+        else:
+            self.names.pop(fid, None)
+        save_names(self.names)
+
+    def on_rename(self, _btn, fid):
+        res = self.ask_name("Rename finger", self.label_of(fid))
+        if res is None:
+            return
+        self.set_name(fid, res[1])
+        self.fill_list(self.enrolled)
+        self.say(f'Renamed to "{self.label_of(fid)}".', "ok")
+
+    def on_add(self, *_):
+        free = [f for f, _ in FINGERS if f not in self.enrolled]
+        if not free:
+            self.say("All 10 fingers are already enrolled.", "warn")
+            return
+        res = self.ask_name("Add finger", "", slots=free)
+        if res is None:
+            return
+        slot, name = res
+        self.set_name(slot, name)
+        self.on_enroll(slot)
+
+    def on_reenroll(self, _btn, fid):
+        self.on_enroll(fid)
+
+    def confirm(self, text):
+        dlg = Gtk.MessageDialog(transient_for=self, modal=True, message_type=Gtk.MessageType.QUESTION,
+                                buttons=Gtk.ButtonsType.YES_NO, text=text)
+        resp = dlg.run()
+        dlg.destroy()
+        return resp == Gtk.ResponseType.YES
+
+    def on_delete_one(self, _btn, fid):
+        if not self.confirm(f'Delete fingerprint "{self.label_of(fid)}"?'):
+            return
+        self.set_busy("enroll")
+        self._last_action = None
+        self.say("Deleting…", "info", "Enter your password if a dialog asks for it.")
+
+        def claimed():
+            try:
+                self.dev.DeleteEnrolledFinger(fid, dbus_interface=DEV_IFACE)
+                label = self.label_of(fid)
+                self.names.pop(fid, None)
+                save_names(self.names)
+                self.say(f'"{label}" deleted.', "ok")
+            except dbus.DBusException as e:
+                self.say("Could not delete.", "err", e.get_dbus_name())
+            self.release()
+            self.set_busy(None)
+            self.refresh()
+
+        self.claim(claimed)
+
+    def on_delete_all(self, *_):
+        if not self.confirm("Delete ALL enrolled fingerprints?"):
+            return
+        self.set_busy("enroll")
+        self._last_action = None
+
+        def claimed():
+            try:
+                self.dev.DeleteEnrolledFingers2(dbus_interface=DEV_IFACE)
+                self.names = {}
+                save_names(self.names)
+                self.say("All fingerprints deleted.", "ok", "Click ＋ Add finger to enroll again.")
+            except dbus.DBusException as e:
+                self.say("Could not delete.", "err", e.get_dbus_name())
+            self.release()
+            self.set_busy(None)
+            self.refresh()
+
+        self.claim(claimed)
+
+    # ---------- dbus ----------
+    def get_device(self):
+        mgr = self.bus.get_object(BUS_NAME, MANAGER_PATH)
+        path = mgr.GetDefaultDevice(dbus_interface="net.reactivated.Fprint.Manager")
+        self.dev_path = path
+        self.dev = self.bus.get_object(BUS_NAME, path)
+        return self.dev
+
+    def listen(self, signal, handler):
+        self.receivers.append(self.bus.add_signal_receiver(
+            handler, signal_name=signal, dbus_interface=DEV_IFACE, path=self.dev_path))
+
+    def unlisten(self):
+        for r in self.receivers:
+            r.remove()
+        self.receivers = []
+
+    def release(self):
+        self.unlisten()
+        if self.dev is not None:
+            try:
+                self.dev.Release(dbus_interface=DEV_IFACE)
+            except dbus.DBusException:
+                pass
+
+    def claim(self, then):
+        try:
+            self.get_device()
+        except dbus.DBusException as e:
+            self.on_driver_error(f"Cannot open the reader: {e.get_dbus_name()}")
+            return
+        self.dev.Claim("", dbus_interface=DEV_IFACE, timeout=CALL_TIMEOUT,
+                       reply_handler=then, error_handler=self.on_claim_error)
+
+    def on_claim_error(self, e):
+        name = e.get_dbus_name() or ""
+        if "AlreadyInUse" in name:
+            self.set_busy(None)
+            self.say("The reader is being used by another program.", "err",
+                     "Usually the lock screen. Close it and try again.")
+        elif "PermissionDenied" in name:
+            self.set_busy(None)
+            self.say("Permission denied.", "err", "The password was wrong or the dialog was cancelled.")
+        else:
+            self.on_driver_error(f"Could not claim the reader: {name or e}")
+
+    def on_driver_error(self, why):
+        """Driver stuck: restart it automatically, at most twice in a row."""
+        self.release()
+        if self.auto_reset_tries < 2:
+            self.auto_reset_tries += 1
+            self.reset_driver(f"{why} → restarting the driver automatically.", retry=self._last_action)
+        else:
+            self.auto_reset_tries = 0
+            self.set_busy(None)
+            self.say("The driver still fails after 2 restarts.", "err",
+                     "Shut the laptop down completely (not restart), wait 10 s, turn it on again.")
+
+    def spawn(self, cmd, on_exit):
+        try:
+            pid, *_ = GLib.spawn_async(cmd, flags=GLib.SpawnFlags.SEARCH_PATH |
+                                       GLib.SpawnFlags.DO_NOT_REAP_CHILD)
+            GLib.child_watch_add(GLib.PRIORITY_DEFAULT, pid, lambda _p, status: on_exit(status))
+            return True
+        except GLib.Error as e:
+            self.set_busy(None)
+            self.say("Could not run the helper.", "err", str(e))
+            return False
+
+    def reset_driver(self, why, retry=None):
+        self.set_busy("reset")
+        self.say("Restarting the driver…", "warn", why)
+        self.progress.set_fraction(0)
+        self.progress.set_text("")
+
+        def done(status):
+            if status != 0:
+                self.set_busy(None)
+                self.say("The driver restart failed.", "err", f"pkexec exited with {status}")
+                return
+            GLib.timeout_add(1500, after)
+
+        def after():
+            self.set_busy(None)
+            self.refresh()
+            self.refresh_system()
+            if retry:
+                self.log("Retrying…", "info")
+                retry()
+            else:
+                self.say("Driver restarted. Try again.", "ok")
+            return False
+
+        self.spawn(RESET_CMD, done)
+
+    def on_repair(self, *_):
+        self.set_busy("repair")
+        self.say("Repairing…", "info", "Enter your password in the dialog. This takes a few seconds.")
+
+        def done(status):
+            self.set_busy(None)
+            self.refresh()
+            self.refresh_system()
+            if status == 0:
+                self.say("Repair finished.", "ok", "Check the System tab — everything should be green.")
+            else:
+                self.say("Repair failed or was cancelled.", "err", f"Exit status {status}")
+
+        self.spawn(REPAIR_CMD, done)
+
+    # ---------- enroll ----------
+    def on_enroll(self, finger):
+        self.auto_reset_tries = 0
+        self._last_action = lambda: self.start_enroll(finger)
+        self.start_enroll(finger)
+
+    def start_enroll(self, finger):
+        self.set_busy("enroll")
+        self.say("Preparing the reader…", "info", "Enter your password if a dialog asks for it.")
+
+        def claimed():
+            try:
+                enrolled = [str(f) for f in self.dev.ListEnrolledFingers("", dbus_interface=DEV_IFACE)]
+            except dbus.DBusException:
+                enrolled = []
+            if finger in enrolled:
+                try:
+                    self.dev.DeleteEnrolledFinger(finger, dbus_interface=DEV_IFACE)
+                    self.log(f"Old data for {FINGER_NAME[finger]} deleted.", "info")
+                except dbus.DBusException as e:
+                    self.log(f"Could not delete old data: {e.get_dbus_name()}", "warn")
+            try:
+                self.stages = int(self.dev.Get(DEV_IFACE, "num-enroll-stages",
+                                               dbus_interface=dbus.PROPERTIES_IFACE))
+            except dbus.DBusException:
+                self.stages = 0
+            self.stage_done = 0
+            self.update_progress()
+            self.listen("EnrollStatus", self.on_enroll_status)
+            self.dev.EnrollStart(finger, dbus_interface=DEV_IFACE, timeout=CALL_TIMEOUT,
+                                 reply_handler=lambda: self.say(
+                                     f'Place "{self.label_of(finger)}" on the sensor.', "info",
+                                     "Touch for about 1 s, then lift. Shift the position a little each time."),
+                                 error_handler=lambda e: self.on_driver_error(
+                                     f"Could not start enrolling: {e.get_dbus_name()}"))
+
+        self.claim(claimed)
+
+    def update_progress(self):
+        if self.stages > 0:
+            self.progress.set_fraction(min(self.stage_done / self.stages, 1.0))
+            self.progress.set_text(f"{self.stage_done} / {self.stages} touches")
+        else:
+            self.progress.pulse()
+            self.progress.set_text(f"{self.stage_done} touches")
+
+    def on_enroll_status(self, result, done):
+        result = str(result)
+        kind, msg = ENROLL_MSG.get(result, ("warn", result))
+        if result == "enroll-stage-passed":
+            self.stage_done += 1
+            self.update_progress()
+            left = max(self.stages - self.stage_done, 0)
+            self.say(msg, kind, f"About {left} touches left." if self.stages else None)
+        elif result == "enroll-completed":
+            self.stage_done = self.stages or self.stage_done
+            self.update_progress()
+            self.finish_op()
+            self.auto_reset_tries = 0
+            self.refresh()
+            self.say(msg, "ok", f"Now click 'Test {TEST_ROUNDS}×' to make sure it works.")
+            return
+        elif kind == "err":
+            if result in ("enroll-unknown-error", "enroll-disconnected", "enroll-failed"):
+                self.on_driver_error(msg)
+            else:
+                self.finish_op()
+                self.say(msg, "err")
+            return
+        else:
+            self.say(msg, kind)
+        if done:
+            self.finish_op()
+
+    def finish_op(self):
+        op = self.op
+        if self.dev is not None:
+            try:
+                if op == "enroll":
+                    self.dev.EnrollStop(dbus_interface=DEV_IFACE)
+                elif op == "verify":
+                    self.dev.VerifyStop(dbus_interface=DEV_IFACE)
+            except dbus.DBusException:
+                pass
+        self.release()
+        self.set_busy(None)
+
+    # ---------- verify ----------
+    def on_test(self, *_):
+        self.auto_reset_tries = 0
+        self._last_action = self.start_verify_session
+        self.test_round = 0
+        self.test_ok = 0
+        self.test_bad = 0
+        self.start_verify_session()
+
+    def start_verify_session(self):
+        self.set_busy("verify")
+        self.say("Preparing the reader…", "info")
+
+        def claimed():
+            self.listen("VerifyStatus", self.on_verify_status)
+            self.next_round()
+
+        self.claim(claimed)
+
+    def next_round(self):
+        self.test_round += 1
+        self.progress.set_fraction((self.test_round - 1) / TEST_ROUNDS)
+        self.progress.set_text(f"Test {self.test_round} / {TEST_ROUNDS}  ·  match {self.test_ok}  ·  fail {self.test_bad}")
+        self.dev.VerifyStart("any", dbus_interface=DEV_IFACE, timeout=CALL_TIMEOUT,
+                             reply_handler=lambda: self.say(
+                                 f"Test {self.test_round}/{TEST_ROUNDS}: place your finger.", "info",
+                                 "Touch for about 1 s, then lift."),
+                             error_handler=self.on_verify_start_error)
+
+    def on_verify_start_error(self, e):
+        name = e.get_dbus_name() or str(e)
+        if "NoEnrolledPrints" in name:
+            self.release()
+            self.set_busy(None)
+            self.say("No fingers enrolled yet.", "err", "Click ＋ Add finger first.")
+        else:
+            self.on_driver_error(f"Could not start the test: {name}")
+
+    def on_verify_status(self, result, done):
+        result = str(result)
+        kind, msg = VERIFY_MSG.get(result, ("warn", result))
+        if kind == "err":
+            self.on_driver_error(msg)
+            return
+        if not done:
+            self.say(msg, kind)
+            return
+        try:
+            self.dev.VerifyStop(dbus_interface=DEV_IFACE)
+        except dbus.DBusException:
+            pass
+        if result == "verify-match":
+            self.test_ok += 1
+        else:
+            self.test_bad += 1
+        self.say(f"Test {self.test_round}/{TEST_ROUNDS}: {msg}", kind, "Lift your finger…")
+        if self.test_round >= TEST_ROUNDS:
+            self.progress.set_fraction(1.0)
+            self.progress.set_text(f"match {self.test_ok}  ·  fail {self.test_bad}")
+            self.release()
+            self.set_busy(None)
+            self.auto_reset_tries = 0
+            self.report_test()
+        else:
+            GLib.timeout_add(1500, lambda: (self.op == "verify" and self.next_round(), False)[1])
+
+    def report_test(self):
+        ok, n = self.test_ok, TEST_ROUNDS
+        if ok == n:
+            self.say(f"Result: {ok}/{n} matched. Your fingerprint is ready to use.", "ok")
+        elif ok >= n - 1:
+            self.say(f"Result: {ok}/{n} matched. Good.", "ok",
+                     "An occasional miss is normal. Enroll a second finger as a backup.")
+        elif ok > 0:
+            self.say(f"Result: {ok}/{n} matched. Not reliable yet.", "warn",
+                     "Re-enroll this finger and vary the position more while enrolling.")
+        else:
+            self.say(f"Result: 0/{n} matched.", "err", "Re-enroll this finger.")
+
+    # ---------- misc ----------
+    def on_stop(self, *_):
+        self.finish_op()
+        self.say("Stopped.", "warn")
+
+    def on_quit(self, *_):
+        if self.op in ("enroll", "verify"):
+            self.finish_op()
+        Gtk.main_quit()
+
+
+def main():
+    if not shutil.which("pkexec"):
+        print("warning: pkexec not found; driver restart and repair will not work")
+    App()
+    Gtk.main()
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,16 @@
+#!/bin/sh
+# debian-fingerprint-easy: safety net. Restart the fingerprint stack only on real
+# driver failures. A plain cancel (0x800703e3) is handled by the patched driver.
+last=0
+journalctl -f -n0 -o cat -u fprintd.service -u tudor-host-launcher.service | while read -r line; do
+  case "$line" in
+    *"Error starting capture: 0x800703e3"*) ;;
+    *"Verify action failed"*|*"Enroll action failed"*|*"Identify action failed"*|*"Tudor host process died"*|*"Error starting capture"*)
+      now=$(date +%s)
+      if [ $((now - last)) -ge 8 ]; then
+        last=$now
+        logger -t fpm-watchdog "trigger: $line"
+        /usr/local/sbin/fpm-reset
+      fi ;;
+  esac
+done

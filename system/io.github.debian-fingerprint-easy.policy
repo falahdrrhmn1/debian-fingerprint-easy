@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<policyconfig>
+  <vendor>debian-fingerprint-easy</vendor>
+  <action id="io.github.debian-fingerprint-easy.reset">
+    <description>Restart the fingerprint driver</description>
+    <message>Restart the fingerprint driver</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>yes</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/local/sbin/fpm-reset</annotate>
+  </action>
+  <action id="io.github.debian-fingerprint-easy.repair">
+    <description>Repair the fingerprint setup</description>
+    <message>Authentication is required to repair the fingerprint setup</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/local/sbin/fpm-repair</annotate>
+  </action>
+</policyconfig>

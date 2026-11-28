@@ -1,0 +1,3 @@
+#!/bin/sh
+# debian-fingerprint-easy (dpkg-divert): lock dialog without the busy cursor.
+LD_PRELOAD="/usr/local/lib/debian-fingerprint-easy/libnobusycursor.so${LD_PRELOAD:+:$LD_PRELOAD}" exec /usr/libexec/xfce4-screensaver-dialog.real "$@"

@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Fingerprint Manager
+GenericName=Fingerprint
+Comment=Enroll, test and repair fingerprint login
+Exec=fingerprint-manager
+Icon=fingerprint-manager
+Terminal=false
+Categories=Settings;System;Security;
+Keywords=fingerprint;fprint;biometric;login;unlock;
+StartupWMClass=fingerprint-manager

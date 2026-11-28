@@ -1,0 +1,18 @@
+#!/bin/sh
+# debian-fingerprint-easy: restart the fingerprint stack (fprintd + Tudor host, if present).
+# fprintd can hang while stopping after a Tudor host crash, so it is killed outright.
+systemctl kill -s KILL fprintd.service 2>/dev/null
+if systemctl cat tudor-host-launcher.service >/dev/null 2>&1; then
+  systemctl kill -s KILL tudor-host-launcher.service 2>/dev/null
+  pkill -KILL -x tudor_host 2>/dev/null
+  systemctl reset-failed tudor-host-launcher.service 2>/dev/null
+fi
+systemctl reset-failed fprintd.service 2>/dev/null
+systemctl stop fprintd.service 2>/dev/null
+if systemctl cat tudor-host-launcher.service >/dev/null 2>&1; then
+  systemctl stop tudor-host-launcher.service 2>/dev/null
+  systemctl start tudor-host-launcher.service
+fi
+# Start fprintd right away so the reader is warm (pairing takes ~3 s on Tudor sensors).
+systemctl start fprintd.service
+logger -t fpm-reset "fingerprint stack restarted"

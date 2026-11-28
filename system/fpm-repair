@@ -1,0 +1,3 @@
+#!/bin/sh
+# debian-fingerprint-easy: re-apply the system integration (used by Fingerprint Manager).
+exec /usr/local/lib/debian-fingerprint-easy/install.sh --integration-only --yes

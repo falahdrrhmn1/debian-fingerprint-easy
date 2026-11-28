@@ -1,0 +1,4 @@
+#!/bin/sh
+# debian-fingerprint-easy: restart the fingerprint stack after suspend/hibernate.
+[ "$1" = post ] && (sleep 2; /usr/local/sbin/fpm-reset) &
+exit 0
