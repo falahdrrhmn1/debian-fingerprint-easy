@@ -9,7 +9,7 @@ Manager**, a small app to enroll, test, rename and delete fingerprints and to
 repair the setup when something goes wrong.
 
 ```sh
-git clone https://github.com/<you>/debian-fingerprint-easy.git
+git clone https://github.com/falahdrrhmn1/debian-fingerprint-easy.git
 cd debian-fingerprint-easy
 ./install.sh
 ```
