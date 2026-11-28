@@ -106,6 +106,12 @@ build_tudor_stack() {
     || die "No libfprint-tod release $tag found for your libfprint $ver."
   c_info "Building libfprint-tod $tag…"
   as_user mkdir -p "$dir"
+  if [ "$install_after" = 1 ]; then
+    # Anything installed as root must come from a fresh, private build directory.
+    [ ! -e "$dir/libfprint" ] && [ ! -e "$dir/synaTudor" ] || die "Build directory $dir is not empty."
+    [ "$(stat -c %u "$dir")" = "$(as_user id -u)" ] && [ "$(stat -c %a "$dir")" = 700 ] \
+      || die "Build directory $dir has unsafe ownership/permissions."
+  fi
   [ -d "$dir/libfprint" ] || as_user git -c advice.detachedHead=false clone -q --depth 1 --branch "$tag" "$LIBFPRINT_TOD_URL" "$dir/libfprint"
   ma=$(multiarch)
   if [ ! -f "$dir/libfprint/build/build.ninja" ]; then
@@ -117,6 +123,10 @@ build_tudor_stack() {
   c_ok "libfprint-tod built"
 
   if [ "$install_after" = 1 ]; then
+    want=$(git ls-remote --tags "$LIBFPRINT_TOD_URL" "refs/tags/$tag^{}" | cut -f1)
+    [ -n "$want" ] || want=$(git ls-remote --tags "$LIBFPRINT_TOD_URL" "refs/tags/$tag" | cut -f1)
+    [ "$(as_user git -C "$dir/libfprint" rev-parse HEAD)" = "$want" ] \
+      || die "libfprint-tod source does not match release $tag; refusing to install."
     meson install -C "$dir/libfprint/build" --no-rebuild >/dev/null
     mkdir -p "$STATE"
     cp "$dir/libfprint/build/meson-logs/install-log.txt" "$STATE/libfprint-installed-files.txt"
@@ -143,6 +153,10 @@ build_tudor_stack() {
   c_ok "synaTudor built (with the cancel/abort fix)"
 
   if [ "$install_after" = 1 ]; then
+    [ "$(as_user git -C "$dir/synaTudor" rev-parse HEAD)" = "$SYNATUDOR_COMMIT" ] \
+      || die "synaTudor source is not at the pinned commit; refusing to install."
+    as_user git -C "$dir/synaTudor" diff | cmp -s - "$SRC/patches/synaTudor-fix-pipe-abort.patch" \
+      || die "synaTudor source has unexpected changes; refusing to install."
     meson install -C "$dir/synaTudor/build" --no-rebuild >/dev/null
     cp "$dir/synaTudor/build/meson-logs/install-log.txt" "$STATE/synatudor-installed-files.txt"
     udevadm control --reload
@@ -178,7 +192,17 @@ if [ "$MODE" = full ]; then
       echo "driver in a sandbox. This will build libfprint-tod and synaTudor from source"
       echo "(a few minutes) and download the driver from download.lenovo.com."
       confirm "Continue?" || die "Aborted."
-      build_tudor_stack "${XDG_CACHE_HOME:-/var/tmp}/$PROJECT-build" 1
+      # Fresh private (0700) build directory owned by the invoking user, never a
+      # predictable shared path: everything in it gets installed as root.
+      if [ -n "$BUILD_USER" ] && [ "$BUILD_USER" != root ]; then
+        cache=$(getent passwd "$BUILD_USER" | cut -d: -f6)/.cache
+        as_user mkdir -p "$cache"
+        builddir=$(as_user mktemp -d "$cache/$PROJECT-build.XXXXXX")
+      else
+        builddir=$(mktemp -d "/root/$PROJECT-build.XXXXXX")
+      fi
+      build_tudor_stack "$builddir" 1
+      rm -rf "$builddir"
     fi
   else
     c_info "No Tudor reader found; using the readers supported by stock libfprint."
