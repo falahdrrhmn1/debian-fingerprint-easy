@@ -17,7 +17,7 @@ rm -f /etc/systemd/system/fpm-watchdog.service /etc/systemd/system/fpm-fprintd-w
       /etc/systemd/system/fprintd.service.d/fpm-no-timeout.conf \
       /usr/lib/systemd/system-sleep/fpm-resume \
       /usr/share/polkit-1/actions/io.github.debian-fingerprint-easy.policy \
-      /usr/local/sbin/fpm-reset /usr/local/sbin/fpm-watchdog /usr/local/sbin/fpm-repair \
+      /usr/local/sbin/fpm-reset /usr/local/sbin/fpm-ensure /usr/local/sbin/fpm-watchdog /usr/local/sbin/fpm-repair \
       /usr/local/bin/fingerprint-manager \
       /usr/local/share/applications/fingerprint-manager.desktop \
       /usr/local/share/icons/hicolor/scalable/apps/fingerprint-manager.svg

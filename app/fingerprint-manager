@@ -154,7 +154,16 @@ def system_checks():
                    else "Hook missing. Use Repair."))
 
     if os.path.exists("/usr/libexec/xfce4-screensaver-dialog") or os.path.exists("/usr/libexec/xfce4-screensaver-dialog.real"):
-        if file_contains("/etc/pam.d/xfce4-screensaver", "pam_fprintd"):
+        if os.path.exists("/usr/local/bin/fpunlock"):
+            st = run(["systemctl", "--user", "is-active", "fpunlock.service"]).strip()
+            if file_contains("/etc/pam.d/xfce4-screensaver", "pam_fprintd"):
+                checks.append(("XFCE lock screen", "warn", "Two programs compete for the reader. Use Repair."))
+            elif st == "active":
+                checks.append(("XFCE lock screen", "ok", "Finger and password work at the same time (fpunlock)"))
+            else:
+                checks.append(("XFCE lock screen", "err",
+                               f"fpunlock is {st or 'not running'}: systemctl --user restart fpunlock"))
+        elif file_contains("/etc/pam.d/xfce4-screensaver", "pam_fprintd"):
             checks.append(("XFCE lock screen", "ok", "Fingerprint enabled"))
         else:
             checks.append(("XFCE lock screen", "warn", "Fingerprint not enabled. Use Repair."))

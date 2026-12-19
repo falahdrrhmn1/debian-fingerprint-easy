@@ -116,7 +116,7 @@ Enrolled fingerprints in `/var/lib/fprint` are kept.
 
 ```
 /usr/local/bin/fingerprint-manager                 the app
-/usr/local/sbin/fpm-reset | fpm-watchdog | fpm-repair
+/usr/local/sbin/fpm-reset | fpm-ensure | fpm-watchdog | fpm-repair
 /etc/systemd/system/fpm-watchdog.service
 /etc/systemd/system/fpm-fprintd-warm.service
 /etc/systemd/system/fprintd.service.d/fpm-no-timeout.conf

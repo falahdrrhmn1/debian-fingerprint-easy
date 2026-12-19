@@ -219,11 +219,15 @@ fi
 c_info "Installing system integration…"
 install -d "$PAYLOAD" "$STATE"
 # Keep a copy of the installer so Fingerprint Manager can run "Repair".
-for f in install.sh uninstall.sh; do install -m755 "$SRC/$f" "$PAYLOAD/$f"; done
-rm -rf "$PAYLOAD/system" "$PAYLOAD/app" "$PAYLOAD/shim" "$PAYLOAD/patches"
-cp -r "$SRC/system" "$SRC/app" "$SRC/shim" "$SRC/patches" "$PAYLOAD/"
+# "Repair" runs that very copy: nothing to copy then, and it must not delete itself.
+if [ "$SRC" != "$PAYLOAD" ]; then
+  for f in install.sh uninstall.sh; do install -m755 "$SRC/$f" "$PAYLOAD/$f"; done
+  rm -rf "$PAYLOAD/system" "$PAYLOAD/app" "$PAYLOAD/shim" "$PAYLOAD/patches"
+  cp -r "$SRC/system" "$SRC/app" "$SRC/shim" "$SRC/patches" "$PAYLOAD/"
+fi
 
 install -m755 "$SRC/system/fpm-reset" /usr/local/sbin/fpm-reset
+install -m755 "$SRC/system/fpm-ensure" /usr/local/sbin/fpm-ensure
 install -m755 "$SRC/system/fpm-watchdog" /usr/local/sbin/fpm-watchdog
 install -m755 "$SRC/system/fpm-repair" /usr/local/sbin/fpm-repair
 install -m644 "$SRC/system/fpm-watchdog.service" /etc/systemd/system/fpm-watchdog.service
@@ -244,12 +248,20 @@ if [ -x /usr/libexec/xfce4-screensaver-dialog ] || [ -x /usr/libexec/xfce4-scree
   pam=/etc/pam.d/xfce4-screensaver
   if [ -f "$pam" ]; then
     [ -f "$STATE/xfce4-screensaver.pam.orig" ] || cp "$pam" "$STATE/xfce4-screensaver.pam.orig"
-    if grep -q pam_fprintd "$pam"; then
+    if [ -x /usr/local/bin/fpunlock ]; then
+      # fpunlock waits for a finger in parallel with the password. pam_fprintd would
+      # claim the reader too and swallow the password typed meanwhile.
+      sed -i '/pam_fprintd\.so/d' "$pam"
+    elif grep -q pam_fprintd "$pam"; then
       sed -i 's/^\(auth[[:space:]]\+sufficient[[:space:]]\+pam_fprintd\.so\).*/\1 max-tries=3 timeout=15/' "$pam"
     else
       sed -i '1i auth\tsufficient\tpam_fprintd.so max-tries=3 timeout=15' "$pam"
     fi
-    c_ok "XFCE lock screen: fingerprint enabled (3 tries, 15 s)"
+    if [ -x /usr/local/bin/fpunlock ]; then
+      c_ok "XFCE lock screen: fingerprint handled by fpunlock (password works at the same time)"
+    else
+      c_ok "XFCE lock screen: fingerprint enabled (3 tries, 15 s)"
+    fi
   fi
   if command -v gcc >/dev/null && pkg-config --exists gdk-3.0; then
     # shellcheck disable=SC2046
